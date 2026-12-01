@@ -37,10 +37,42 @@ const BET_MINIMUM = 1;
 const MAX_REROLLS = 2;
 
 // Uden en grænse venter driveren 30 sekunder på en database der ikke svarer.
-// Kvitteringen til Discord er allerede sendt på det tidspunkt, så brugeren ville
-// stå med en "tænker"-boble der aldrig bliver til noget. Fejler vi hurtigt,
-// fanger catch'en i replyToCommand det og skriver en rigtig fejlbesked.
-const MONGO_TIMEOUTS = { serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000 };
+// Workers giver kun arbejdet i waitUntil 30 sekunder efter kvitteringen, så
+// alle forsøg tilsammen skal kunne nå at fejle og stadig levere en fejlbesked
+// i stedet for en "tænker"-boble der aldrig bliver til noget: 2 × 8 sekunder.
+// Hver forespørgsel åbner en ny forbindelse (DNS, TLS og login mod Atlas), og
+// det er dén der indimellem er langsom eller går tabt — et nyt forsøg lykkes
+// som regel.
+const MONGO_TIMEOUTS = { serverSelectionTimeoutMS: 8000, connectTimeoutMS: 8000 };
+const MONGO_CONNECT_ATTEMPTS = 2;
+
+// Databasen kunne slet ikke nås. Holdes adskilt fra fejl under selve
+// kommandoen, så brugeren ved at intet er skrevet, og loggen viser hvilken
+// af de to det var.
+class DatabaseUnreachableError extends Error {
+    constructor(cause) {
+        super(`MongoDB kunne ikke nås efter ${MONGO_CONNECT_ATTEMPTS} forsøg`, { cause });
+        this.name = "DatabaseUnreachableError";
+    }
+}
+
+// Kun selve forbindelsen prøves igen. Den har ikke skrevet noget endnu, så et
+// nyt forsøg kan ikke gøre skade — det kunne en gentaget kommando.
+async function connectMongo(env) {
+    for (let attempt = 1; ; attempt++) {
+        const started = Date.now();
+        const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+        try {
+            await client.connect();
+            if (attempt > 1) console.log(`MongoDB forbundet i forsøg ${attempt} efter ${Date.now() - started} ms`);
+            return client;
+        } catch (error) {
+            await client.close().catch(() => {});
+            console.warn(`MongoDB-forbindelse fejlede i forsøg ${attempt} efter ${Date.now() - started} ms:`, error);
+            if (attempt >= MONGO_CONNECT_ATTEMPTS) throw new DatabaseUnreachableError(error);
+        }
+    }
+}
 
 export default {
     async scheduled(event, env, ctx) {
@@ -226,7 +258,9 @@ async function replyToCommand(interaction, env, ctx) {
         reply = await runCommand(interaction, env, ctx);
     } catch (error) {
         console.error(`En fejl opstod i botten (${label}, ${Date.now() - started} ms):`, error);
-        reply = { content: "❌ Der skete en uventet fejl i databasen. Prøv igen senere." };
+        reply = { content: error instanceof DatabaseUnreachableError
+            ? "❌ Kunne ikke få forbindelse til databasen, så intet er gemt. Prøv igen om lidt."
+            : "❌ Der skete en uventet fejl i databasen. Prøv igen senere." };
     }
     await sendReply(interaction, reply);
     console.log(`${label} leveret efter ${Date.now() - started} ms`);
@@ -276,9 +310,8 @@ async function runCommand(interaction, env, ctx) {
     const channel_id = interaction.channel_id;
     const guild_id = interaction.guild_id;
 
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env);
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
 
         // Hjælpefunktion til at sende svar tilbage
@@ -2374,10 +2407,9 @@ export function rngdleHistoryPage(h, targetId, page) {
 // Klikket er allerede kvitteret, så den nye side leveres ved at redigere den
 // besked knapperne sidder på.
 async function turnRngdleHistoryPage(interaction, env, targetId, page) {
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env);
     let reply;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
         const history = await getRngdlePlayerHistory(db, interaction.channel_id, targetId, getBannedRngdleIds(env));
         if (history) {
@@ -2410,10 +2442,9 @@ async function announceRngdleWinner(env) {
     if (parts.hour !== 16) return;
 
     const banned = getBannedRngdleIds(env);
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env);
     let sections, standings;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
 
         const match = { channelId: env.RNGDLE_CHANNEL_ID, dateKey: parts.dateKey };
@@ -2977,10 +3008,9 @@ async function ingestWordleResults(env) {
     const messages = (await fetchWordleMessages(env)).filter(m => hasWordleResultLines(m.content));
     if (messages.length === 0) return;
 
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env);
     let announcement = null;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
         await ensureWordleDayIndex(db);
 
