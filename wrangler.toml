@@ -1,6 +1,8 @@
 name = "elo-bot"
 main = "src/index.js"
-compatibility_date = "2024-09-23"
+# MongoDB-driveren bruger node:net og node:tls, som Cloudflare understøtter med
+# nodejs_compat fra denne dato.
+compatibility_date = "2025-03-20"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
@@ -34,3 +36,9 @@ crons = ["0 14 * * *", "0 15 * * *", "*/5 4-9 * * *"]
 # gemte logs er der intet at kigge på bagefter.
 [observability]
 enabled = true
+
+# Fejl fra botten, én nøgle pr. fejl, gemt i 30 dage. Læses med
+# `npx wrangler kv key list --binding ERROR_LOG --remote` — se src/error-log.js.
+[[kv_namespaces]]
+binding = "ERROR_LOG"
+id = "91685f7c009545ceb79bec35af83128a"

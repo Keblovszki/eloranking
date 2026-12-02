@@ -181,6 +181,33 @@ npx wrangler secret put DISCORD_BOT_TOKEN
 npx wrangler deploy
 ```
 
+### Fejlkassen
+
+Går en kommando eller et cron-job galt, gemmer botten fejlen i KV-kassen
+`ERROR_LOG`: hvor det skete, hvem der kørte hvad, fejlen med årsagskæde og
+stakken. Kassen afhænger ikke af MongoDB, så en fejl i databasen bliver også
+skrevet ned. En indførsel forsvinder af sig selv efter 30 dage.
+
+```bash
+# Oversigt: én linje pr. fejl med tidspunkt, sted og fejltekst
+npx wrangler kv key list --binding ERROR_LOG --remote
+
+# Hele indførslen for én fejl
+npx wrangler kv key get "<nøgle fra listen>" --binding ERROR_LOG --remote
+```
+
+`where` siger hvor fejlen blev fanget: `command` (en slash-kommando),
+`deliver-reply` (svaret kunne ikke leveres til Discord), `roll-history-page`
+eller et af cron-jobbene (`cron:wordle`, `cron:rngdle-winner`,
+`cron:rngdle-bans`). De samme fejl står også i Workers Logs.
+
+Kan databasen ikke nås, prøver botten op til tre gange, før kommandoen fejler.
+`mongo-retry` er et forsøg der blev reddet: brugeren fik sit svar, og
+indførslen fortæller hvor mange forsøg det tog (`attempts`) og hvor længe de
+fejlede varede (`failedMs`). Fejlede alle forsøg, står varighederne på selve
+fejlen som `connectAttemptsMs`. `colo` er Cloudflare-datacentret kaldet
+landede i; cron-job har ikke noget.
+
 ### RNGdle
 
 RNGdle er et terningspil i Discord. Hver spiller får **ét rul om dagen**: botten

@@ -5,6 +5,8 @@ import {
     WORDLE_APP_ID, WORDLE_START_RATING,
     hasWordleResultLines, parseWordleMessage, wordleEloUpdates, wordleStatsIncrement, wordleScoreLabel
 } from "./wordle.js";
+import { recordError } from "./error-log.js";
+import { connectMongo } from "./mongo.js";
 
 const DB_ELO_NAME = "EloRanking";
 const PLAYERS_COLLECTION = "Players";
@@ -36,19 +38,11 @@ const BET_MINIMUM = 1;
 // makker man gerne vil have — og så er der ikke meget "random" tilbage.
 const MAX_REROLLS = 2;
 
-// Uden en grænse venter driveren 30 sekunder på en database der ikke svarer.
-// Kvitteringen til Discord er allerede sendt på det tidspunkt, så brugeren ville
-// stå med en "tænker"-boble der aldrig bliver til noget. Fejler vi hurtigt,
-// fanger catch'en i replyToCommand det og skriver en rigtig fejlbesked.
-const MONGO_TIMEOUTS = { serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000 };
-
 export default {
     async scheduled(event, env, ctx) {
-        ctx.waitUntil(enforceRngdleBans(env));
-        ctx.waitUntil(announceRngdleWinner(env));
-        ctx.waitUntil(ingestWordleResults(env).catch(
-            err => console.error("Wordle-indlæsningen fejlede:", err)
-        ));
+        ctx.waitUntil(enforceRngdleBans(env).catch(err => recordError(env, "cron:rngdle-bans", err)));
+        ctx.waitUntil(announceRngdleWinner(env).catch(err => recordError(env, "cron:rngdle-winner", err)));
+        ctx.waitUntil(ingestWordleResults(env).catch(err => recordError(env, "cron:wordle", err)));
     },
 
     async fetch(request, env, ctx) {
@@ -67,6 +61,7 @@ export default {
         }
 
         const interaction = JSON.parse(new TextDecoder().decode(body));
+        const colo = request.cf?.colo;
 
         if (interaction.type === InteractionType.PING) {
             return Response.json({ type: InteractionResponseType.PONG });
@@ -89,8 +84,8 @@ export default {
             // kvitteres med det samme og beskeden redigeres bagefter.
             if (customId.startsWith("rngdle_history:")) {
                 const [, targetId, page] = customId.split(":");
-                ctx.waitUntil(turnRngdleHistoryPage(interaction, env, targetId, Number(page)).catch(
-                    err => console.error("Kunne ikke bladre i historikken:", err)
+                ctx.waitUntil(turnRngdleHistoryPage(interaction, env, targetId, Number(page), colo).catch(
+                    err => recordError(env, "roll-history-page", err, { user: interaction.member?.user?.id, colo })
                 ));
                 return Response.json({ type: InteractionResponseType.DEFERRED_UPDATE_MESSAGE });
             }
@@ -189,8 +184,8 @@ export default {
             // waitUntil, hvor det ikke bliver afbrudt af at Discord lukker
             // forbindelsen. Uden det kunne fx /accept nå at markere kampen som
             // afgjort i databasen uden nogensinde at nå at skrive det i kanalen.
-            ctx.waitUntil(replyToCommand(interaction, env, ctx).catch(
-                err => console.error("Kunne ikke levere svaret til Discord:", err)
+            ctx.waitUntil(replyToCommand(interaction, env, ctx, colo).catch(
+                err => recordError(env, "deliver-reply", err, { command: name, user: id, colo })
             ));
             return Response.json({
                 type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
@@ -213,7 +208,7 @@ export const EPHEMERAL_COMMANDS = new Set([
     "wordle-ranking", "wordle-stats", "wordle-day", "wordle-seasons"
 ]);
 
-async function replyToCommand(interaction, env, ctx) {
+async function replyToCommand(interaction, env, ctx, colo) {
     // Én linje pr. kommando, også når alt gik godt. "Applikationen svarede ikke"
     // kommer sjældent og aldrig mens nogen kigger med, så det afgørende er
     // bagefter at kunne se om kommandoen overhovedet nåede frem, og hvor længe
@@ -223,9 +218,11 @@ async function replyToCommand(interaction, env, ctx) {
 
     let reply;
     try {
-        reply = await runCommand(interaction, env, ctx);
+        reply = await runCommand(interaction, env, ctx, colo);
     } catch (error) {
-        console.error(`En fejl opstod i botten (${label}, ${Date.now() - started} ms):`, error);
+        await recordError(env, "command", error, {
+            command: interaction.data.name, user: interaction.member?.user?.id, ms: Date.now() - started, colo
+        });
         reply = { content: "❌ Der skete en uventet fejl i databasen. Prøv igen senere." };
     }
     await sendReply(interaction, reply);
@@ -269,16 +266,15 @@ export async function sendReply(interaction, reply) {
     if (!res.ok) console.error(`Discord edit failed (${res.status}): ${await res.text()}`);
 }
 
-async function runCommand(interaction, env, ctx) {
+async function runCommand(interaction, env, ctx, colo) {
     const { name, options } = interaction.data;
     const global_name = memberDisplayName(interaction.member);
     const id = interaction.member.user.id;
     const channel_id = interaction.channel_id;
     const guild_id = interaction.guild_id;
 
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env, { colo });
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
 
         // Hjælpefunktion til at sende svar tilbage
@@ -2373,11 +2369,10 @@ export function rngdleHistoryPage(h, targetId, page) {
 
 // Klikket er allerede kvitteret, så den nye side leveres ved at redigere den
 // besked knapperne sidder på.
-async function turnRngdleHistoryPage(interaction, env, targetId, page) {
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+async function turnRngdleHistoryPage(interaction, env, targetId, page, colo) {
+    const client = await connectMongo(env, { colo });
     let reply;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
         const history = await getRngdlePlayerHistory(db, interaction.channel_id, targetId, getBannedRngdleIds(env));
         if (history) {
@@ -2410,10 +2405,9 @@ async function announceRngdleWinner(env) {
     if (parts.hour !== 16) return;
 
     const banned = getBannedRngdleIds(env);
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env);
     let sections, standings;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
 
         const match = { channelId: env.RNGDLE_CHANNEL_ID, dateKey: parts.dateKey };
@@ -2977,10 +2971,9 @@ async function ingestWordleResults(env) {
     const messages = (await fetchWordleMessages(env)).filter(m => hasWordleResultLines(m.content));
     if (messages.length === 0) return;
 
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env);
     let announcement = null;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
         await ensureWordleDayIndex(db);
 
