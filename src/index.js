@@ -6,7 +6,7 @@ import {
     hasWordleResultLines, parseWordleMessage, wordleEloUpdates, wordleStatsIncrement, wordleScoreLabel
 } from "./wordle.js";
 import { recordError } from "./error-log.js";
-import { connectMongo } from "./mongo.js";
+import { connectMongo, neverConnected } from "./mongo.js";
 
 const DB_ELO_NAME = "EloRanking";
 const PLAYERS_COLLECTION = "Players";
@@ -224,10 +224,18 @@ async function replyToCommand(interaction, env, ctx, colo) {
         await recordError(env, "command", error, {
             command: interaction.data.name, user: interaction.member?.user?.id, ms: Date.now() - started, colo
         });
-        reply = { content: "❌ Der skete en uventet fejl i databasen. Prøv igen senere." };
+        reply = commandErrorReply(error);
     }
     await sendReply(interaction, reply);
     console.log(`${label} leveret efter ${Date.now() - started} ms`);
+}
+
+// Kom forbindelsen aldrig op, er intet skrevet, og det får brugeren at vide. En
+// fejl under selve kommandoen kan have nået at skrive noget, så dér loves intet.
+export function commandErrorReply(error) {
+    return { content: neverConnected(error)
+        ? "❌ Kunne ikke få forbindelse til databasen, så intet er gemt. Prøv igen om lidt."
+        : "❌ Der skete en uventet fejl i databasen. Prøv igen senere." };
 }
 
 // Kvitteringen er allerede sendt, så svaret leveres ved at redigere den.
