@@ -169,6 +169,23 @@ Uafgjort tæller som en halv sejr. Under blind season er den igangværende sæso
 `all-seasons` skjult, som `/stats`; afsluttede sæsoner kan stadig ses. Sæsonen
 afgrænses på samme måde som i `/random-teams`.
 
+## Månedligt sæsonskifte
+
+I kanalerne i `MONTHLY_RESET_CHANNEL_IDS` (`wrangler.toml`, kommaseparerede
+kanal-ID'er) skifter sæsonen af sig selv den 1. i hver måned. Botten gør det
+samme som `/reset-season`: ranglisten arkiveres som den sæson der var i gang, og
+alle starter forfra på 1000. Bagefter skriver den sæsonens double ranking og
+stats i kanalen, også under blind season. Ingen bliver pinget. Det kræver
+`DISCORD_BOT_TOKEN` som secret.
+
+Skiftet sker kl. 07:00 dansk tid, sommer som vinter. Kan databasen eller Discord
+ikke nås, prøver hver af dagens senere cron-kørsler igen, og en sæson der
+allerede er arkiveret bliver ikke arkiveret én gang til. Er ranglisten tom den 1., sker der intet, og der kommer
+ingen besked. Har admin selv kørt `/reset-season` den 1., før botten nåede det,
+nøjes botten med at skrive den sæsons slutstilling.
+
+`/reset-season` virker stadig i alle kanaler, også midt i en måned.
+
 ## Deploy til produktion
 
 ```bash
@@ -199,7 +216,7 @@ npx wrangler kv key get "<nøgle fra listen>" --binding ERROR_LOG --remote
 `where` siger hvor fejlen blev fanget: `command` (en slash-kommando),
 `deliver-reply` (svaret kunne ikke leveres til Discord), `roll-history-page`
 eller et af cron-jobbene (`cron:wordle`, `cron:rngdle-winner`,
-`cron:rngdle-bans`). De samme fejl står også i Workers Logs.
+`cron:rngdle-bans`, `cron:season-reset`). De samme fejl står også i Workers Logs.
 
 Kan databasen ikke nås, prøver botten op til tre gange, før kommandoen fejler.
 `mongo-retry` er et forsøg der blev reddet: brugeren fik sit svar, og

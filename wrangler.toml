@@ -20,6 +20,11 @@ WORDLE_CHANNEL_ID = "1542777817467457588"
 # Tom = ingen er bandlyst. Deploy efter ændring.
 WORDLE_BANNED_IDS = "1499707909582491750"
 
+# Kommaseparerede kanal-ID'er hvor Elo-sæsonen skifter af sig selv den 1. i hver
+# måned: ranglisten arkiveres og nulstilles, og botten skriver sæsonens double
+# ranking og stats i kanalen. Tom = ingen kanaler skifter af sig selv.
+MONTHLY_RESET_CHANNEL_IDS = "1415977214050308147"
+
 # Cron is always UTC, and Copenhagen alternates between UTC+1 (CET) and UTC+2
 # (CEST) across the year — so each Copenhagen hour needs two entries, and each
 # handler only acts on the one that lands on its own hour.
@@ -28,6 +33,9 @@ WORDLE_BANNED_IDS = "1499707909582491750"
 # watching for the Wordle app's morning post, so the standings follow right
 # after it. The window must stay clear of 16:00 Copenhagen, where the RNGdle
 # handler would otherwise announce on every tick.
+# The monthly season reset rides on the same ticks: on the 1st, the tick at
+# 07:00 Copenhagen (05:00 or 06:00 UTC) does the reset, and the rest of that
+# day's ticks are retries. The window must keep covering both of those hours.
 [triggers]
 crons = ["0 14 * * *", "0 15 * * *", "*/5 4-9 * * *"]
 
