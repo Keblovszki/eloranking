@@ -219,6 +219,8 @@ eller et af cron-jobbene (`cron:wordle`, `cron:rngdle-winner`,
 `cron:rngdle-bans`, `cron:season-reset`). De samme fejl står også i Workers Logs.
 
 Kan databasen ikke nås, prøver botten op til tre gange, før kommandoen fejler.
+Kom forbindelsen aldrig op, svarer botten "Kunne ikke få forbindelse til
+databasen, så intet er gemt"; alle andre fejl får den almindelige fejlbesked.
 `mongo-retry` er et forsøg der blev reddet: brugeren fik sit svar, og
 indførslen fortæller hvor mange forsøg det tog (`attempts`) og hvor længe de
 fejlede varede (`failedMs`). Fejlede alle forsøg, står varighederne på selve

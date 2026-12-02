@@ -5,7 +5,7 @@
 //   node test/mongo.mjs
 
 import { MongoNetworkTimeoutError, MongoServerError } from 'mongodb';
-import { connectMongo } from '../src/mongo.js';
+import { connectMongo, neverConnected } from '../src/mongo.js';
 
 const failures = [];
 
@@ -91,6 +91,12 @@ async function connect(env, factory, options = {}) {
     check('alle opgivne klienter lukkes', factory.clients.map(c => c.closed), [true, true, true]);
     check('fejlen bærer varigheden af hvert forsøg', error.connectAttemptsMs.length, 3);
     check('at gemme den endelige fejl er kalderens sag', env.puts.length, 0);
+    check('fejlen kan kendes som en forbindelse der aldrig kom op', neverConnected(error), true);
+}
+
+{
+    check('en fejl midt i en kommando er ikke en manglende forbindelse',
+        [neverConnected(unreachable()), neverConnected(new Error('boom')), neverConnected(undefined)], [false, false, false]);
 }
 
 {
@@ -105,6 +111,7 @@ async function connect(env, factory, options = {}) {
     const { error } = await connect(env, factory);
     check('en database der svarer nej, prøves ikke igen', [factory.clients.length, error === denied], [1, true]);
     check('klienten lukkes alligevel', factory.clients[0].closed, true);
+    check('heller ikke dér kom forbindelsen op', neverConnected(error), true);
 }
 
 {

@@ -17,6 +17,12 @@ function isUnreachable(error) {
     return error instanceof MongoServerSelectionError || error instanceof MongoNetworkError;
 }
 
+// Sandt for en fejl fra connectMongo: forbindelsen kom aldrig op, så kalderen
+// har ikke skrevet noget i databasen.
+export function neverConnected(error) {
+    return Array.isArray(error?.connectAttemptsMs);
+}
+
 // Giver en forbundet klient, som kalderen selv lukker. Hvert forsøg får sin egen
 // klient: en klient der har opgivet at forbinde, bærer rundt på sin fejlede
 // topologi.

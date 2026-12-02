@@ -17,7 +17,7 @@ import {
     recordsForDay, formatRngdleDayResult, fitRngdleAnnouncement,
     seasonAt, countRandomTeams, formatRandomTeams, resolvedUser,
     computeTeamStats, formatTeamStats, formatPlayerTeamStats, teamStatsScope, seasonGameIdFilter,
-    helpMessage, betTeamChoices, betMatchChoices, resultScoreChoices
+    helpMessage, betTeamChoices, betMatchChoices, resultScoreChoices, commandErrorReply
 } from '../src/index.js';
 
 const failures = [];
@@ -551,6 +551,17 @@ check('ingen tidligere rul giver ingen rekorder', recordsForDay([dayRoll('anna',
 
     const long = { ...double, playerName1: 'x'.repeat(120) };
     check('forslag holdes under 100 tegn', betTeamChoices([long], new Map(), undefined)[0].name.length, 100);
+}
+
+// --- Fejl ---
+
+// Kun når forbindelsen aldrig kom op, kan botten love at intet er gemt.
+{
+    const unreachable = Object.assign(new Error('timed out'), { connectAttemptsMs: [5001, 5002, 5003] });
+    check('en database der ikke kunne nås: intet er gemt', commandErrorReply(unreachable),
+        { content: '❌ Kunne ikke få forbindelse til databasen, så intet er gemt. Prøv igen om lidt.' });
+    check('en fejl undervejs lover intet', commandErrorReply(new Error('boom')),
+        { content: '❌ Der skete en uventet fejl i databasen. Prøv igen senere.' });
 }
 
 // --- Hjælp ---
