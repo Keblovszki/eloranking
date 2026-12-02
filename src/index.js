@@ -5,6 +5,8 @@ import {
     WORDLE_APP_ID, WORDLE_START_RATING,
     hasWordleResultLines, parseWordleMessage, wordleEloUpdates, wordleStatsIncrement, wordleScoreLabel
 } from "./wordle.js";
+import { recordError } from "./error-log.js";
+import { connectMongo } from "./mongo.js";
 
 const DB_ELO_NAME = "EloRanking";
 const PLAYERS_COLLECTION = "Players";
@@ -36,19 +38,12 @@ const BET_MINIMUM = 1;
 // makker man gerne vil have — og så er der ikke meget "random" tilbage.
 const MAX_REROLLS = 2;
 
-// Uden en grænse venter driveren 30 sekunder på en database der ikke svarer.
-// Kvitteringen til Discord er allerede sendt på det tidspunkt, så brugeren ville
-// stå med en "tænker"-boble der aldrig bliver til noget. Fejler vi hurtigt,
-// fanger catch'en i replyToCommand det og skriver en rigtig fejlbesked.
-const MONGO_TIMEOUTS = { serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000 };
-
 export default {
     async scheduled(event, env, ctx) {
-        ctx.waitUntil(enforceRngdleBans(env));
-        ctx.waitUntil(announceRngdleWinner(env));
-        ctx.waitUntil(ingestWordleResults(env).catch(
-            err => console.error("Wordle-indlæsningen fejlede:", err)
-        ));
+        ctx.waitUntil(enforceRngdleBans(env).catch(err => recordError(env, "cron:rngdle-bans", err)));
+        ctx.waitUntil(announceRngdleWinner(env).catch(err => recordError(env, "cron:rngdle-winner", err)));
+        ctx.waitUntil(ingestWordleResults(env).catch(err => recordError(env, "cron:wordle", err)));
+        ctx.waitUntil(resetMonthlySeasons(env).catch(err => recordError(env, "cron:season-reset", err)));
     },
 
     async fetch(request, env, ctx) {
@@ -67,6 +62,7 @@ export default {
         }
 
         const interaction = JSON.parse(new TextDecoder().decode(body));
+        const colo = request.cf?.colo;
 
         if (interaction.type === InteractionType.PING) {
             return Response.json({ type: InteractionResponseType.PONG });
@@ -89,8 +85,8 @@ export default {
             // kvitteres med det samme og beskeden redigeres bagefter.
             if (customId.startsWith("rngdle_history:")) {
                 const [, targetId, page] = customId.split(":");
-                ctx.waitUntil(turnRngdleHistoryPage(interaction, env, targetId, Number(page)).catch(
-                    err => console.error("Kunne ikke bladre i historikken:", err)
+                ctx.waitUntil(turnRngdleHistoryPage(interaction, env, targetId, Number(page), colo).catch(
+                    err => recordError(env, "roll-history-page", err, { user: interaction.member?.user?.id, colo })
                 ));
                 return Response.json({ type: InteractionResponseType.DEFERRED_UPDATE_MESSAGE });
             }
@@ -189,8 +185,8 @@ export default {
             // waitUntil, hvor det ikke bliver afbrudt af at Discord lukker
             // forbindelsen. Uden det kunne fx /accept nå at markere kampen som
             // afgjort i databasen uden nogensinde at nå at skrive det i kanalen.
-            ctx.waitUntil(replyToCommand(interaction, env, ctx).catch(
-                err => console.error("Kunne ikke levere svaret til Discord:", err)
+            ctx.waitUntil(replyToCommand(interaction, env, ctx, colo).catch(
+                err => recordError(env, "deliver-reply", err, { command: name, user: id, colo })
             ));
             return Response.json({
                 type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
@@ -213,7 +209,7 @@ export const EPHEMERAL_COMMANDS = new Set([
     "wordle-ranking", "wordle-stats", "wordle-day", "wordle-seasons"
 ]);
 
-async function replyToCommand(interaction, env, ctx) {
+async function replyToCommand(interaction, env, ctx, colo) {
     // Én linje pr. kommando, også når alt gik godt. "Applikationen svarede ikke"
     // kommer sjældent og aldrig mens nogen kigger med, så det afgørende er
     // bagefter at kunne se om kommandoen overhovedet nåede frem, og hvor længe
@@ -223,9 +219,11 @@ async function replyToCommand(interaction, env, ctx) {
 
     let reply;
     try {
-        reply = await runCommand(interaction, env, ctx);
+        reply = await runCommand(interaction, env, ctx, colo);
     } catch (error) {
-        console.error(`En fejl opstod i botten (${label}, ${Date.now() - started} ms):`, error);
+        await recordError(env, "command", error, {
+            command: interaction.data.name, user: interaction.member?.user?.id, ms: Date.now() - started, colo
+        });
         reply = { content: "❌ Der skete en uventet fejl i databasen. Prøv igen senere." };
     }
     await sendReply(interaction, reply);
@@ -269,16 +267,15 @@ export async function sendReply(interaction, reply) {
     if (!res.ok) console.error(`Discord edit failed (${res.status}): ${await res.text()}`);
 }
 
-async function runCommand(interaction, env, ctx) {
+async function runCommand(interaction, env, ctx, colo) {
     const { name, options } = interaction.data;
     const global_name = memberDisplayName(interaction.member);
     const id = interaction.member.user.id;
     const channel_id = interaction.channel_id;
     const guild_id = interaction.guild_id;
 
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env, { colo });
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
 
         // Hjælpefunktion til at sende svar tilbage
@@ -325,28 +322,17 @@ async function runCommand(interaction, env, ctx) {
                 );
                 return respond("You have now reset the full set of games!");
 
-            case "reset-season":
+            case "reset-season": {
                 if (id !== HANNIBAL_ID) return respond("Only admins can use this command!");
-                const session = client.startSession();
-                let newSeasonId = 1;
+                let endedSeasonId;
                 try {
-                    newSeasonId = await currentSeasonId(db, PLAYERS_HISTORY_COLLECTION, channel_id);
-
-                    await session.withTransaction(async () => {
-                        const playersToArchive = await db.collection(PLAYERS_COLLECTION).find({ channelId: channel_id }).toArray();
-                        if (playersToArchive.length === 0) throw new Error("EMPTY");
-
-                        const archivedPlayers = playersToArchive.map(p => ({ ...p, seasonId: newSeasonId, archivedAt: new Date() }));
-                        await db.collection(PLAYERS_HISTORY_COLLECTION).insertMany(archivedPlayers, { session });
-                        await db.collection(PLAYERS_COLLECTION).deleteMany({ channelId: channel_id }, { session });
-                    });
-                    return respond(`Successfully archived Season ${newSeasonId} and reset the ranking for Season ${newSeasonId + 1}!`);
+                    endedSeasonId = await archiveEloSeason(client, db, channel_id);
                 } catch (e) {
-                    if (e.message === "EMPTY") return respond("There are no players to archive. The ranking is already empty.");
                     return respond("An error occurred during the archive process.");
-                } finally {
-                    await session.endSession();
                 }
+                if (endedSeasonId === null) return respond("There are no players to archive. The ranking is already empty.");
+                return respond(`Successfully archived Season ${endedSeasonId} and reset the ranking for Season ${endedSeasonId + 1}!`);
+            }
 
             case "blind-season-toggle":
                 if (id !== HANNIBAL_ID) return respond("Only admins can use this command!");
@@ -577,24 +563,7 @@ async function runCommand(interaction, env, ctx) {
 
                 const sNames = await fetchGuildDisplayNames(env, guild_id);
                 const seasonTitle = `🏆 **Ranking for Season: ${seasonId}** 🏆\n--------------------------------------`;
-                let sLastElo = -1;
-                let sCurrentRank = 0;
-
-                const sPrintRows = sRows.map((row, index) => {
-                    if (row.doubleRanking !== sLastElo) sCurrentRank = index + 1;
-                    sLastElo = row.doubleRanking;
-
-                    const fire = "🔥".repeat(Math.floor(row.winningStreak / 5));
-                    const poop = row.losingStreak >= 10 ? `💩` : "";
-
-                    let rankPrefix = `${sCurrentRank}. `;
-                    if (sCurrentRank === 1) rankPrefix = `🥇`;
-                    else if (sCurrentRank === 2) rankPrefix = `🥈`;
-                    else if (sCurrentRank === 3) rankPrefix = `🥉`;
-
-                    return `${rankPrefix}${currentName(sNames, row.playerId, row.name)}: ${row.doubleRanking} ${fire}${poop}`;
-                });
-                return respond([seasonTitle, ...sPrintRows].join('\n'));
+                return respond([seasonTitle, ...formatRankingRows(sRows, "doubleRanking", sNames)].join('\n'));
 
             case "stats":
                 const statSettings = await db.collection(SETTINGS_COLLECTION).findOne({ channelId: channel_id });
@@ -603,19 +572,7 @@ async function runCommand(interaction, env, ctx) {
                 const statRows = await db.collection(PLAYERS_COLLECTION).find({ channelId: channel_id }).toArray();
                 const statNames = await fetchGuildDisplayNames(env, guild_id);
                 const statSeasonId = await currentSeasonId(db, PLAYERS_HISTORY_COLLECTION, channel_id);
-                // Listen står alfabetisk efter det navn der faktisk bliver vist,
-                // så sorteringen hører til her og ikke i databasen.
-                const statPrint = statRows
-                    .map(row => ({ ...row, shown: currentName(statNames, row.playerId, row.name) }))
-                    .sort((a, b) => a.shown.localeCompare(b.shown))
-                    .map(row => {
-                        const matchesPlayed = row.wins + row.loses;
-                        const winRate = matchesPlayed > 0 ? ((row.wins / matchesPlayed) * 100).toFixed(2) : 0;
-                        let currentStreak = "-";
-                        if (row.winningStreak > 0) currentStreak = `W${row.winningStreak}`;
-                        else if (row.losingStreak > 0) currentStreak = `L${row.losingStreak}`;
-                        return `${row.shown} - MP: ${matchesPlayed}, WR: ${winRate}%, Streak: ${currentStreak}`;
-                    });
+                const statPrint = formatStatsRows(statRows, statNames);
                 if (statPrint.length > 0) return respond([`📊 **Stats — Season ${statSeasonId}** 📊`, ...statPrint].join('\n'));
                 return respond("There are no statistics yet!");
 
@@ -2373,11 +2330,10 @@ export function rngdleHistoryPage(h, targetId, page) {
 
 // Klikket er allerede kvitteret, så den nye side leveres ved at redigere den
 // besked knapperne sidder på.
-async function turnRngdleHistoryPage(interaction, env, targetId, page) {
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+async function turnRngdleHistoryPage(interaction, env, targetId, page, colo) {
+    const client = await connectMongo(env, { colo });
     let reply;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
         const history = await getRngdlePlayerHistory(db, interaction.channel_id, targetId, getBannedRngdleIds(env));
         if (history) {
@@ -2410,10 +2366,9 @@ async function announceRngdleWinner(env) {
     if (parts.hour !== 16) return;
 
     const banned = getBannedRngdleIds(env);
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env);
     let sections, standings;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
 
         const match = { channelId: env.RNGDLE_CHANNEL_ID, dateKey: parts.dateKey };
@@ -2478,6 +2433,171 @@ async function currentSeasonId(db, seasonsCollection, channelId) {
     const last = await db.collection(seasonsCollection)
         .findOne({ channelId }, { sort: { seasonId: -1 }, projection: { seasonId: 1 } });
     return (last?.seasonId ?? 0) + 1;
+}
+
+// --- Sæsonskifte ---
+
+// Arkiverer kanalens rangliste som den igangværende sæson og tømmer den. Arkiv
+// og sletning sker i én transaktion, så en fejl midtvejs ikke efterlader
+// sæsonen både gemt og igangværende. Giver sæsonens nummer, eller null når
+// ranglisten er tom.
+async function archiveEloSeason(client, db, channelId, archivedAt = new Date()) {
+    const seasonId = await currentSeasonId(db, PLAYERS_HISTORY_COLLECTION, channelId);
+    const session = client.startSession();
+    let archived = 0;
+    try {
+        await session.withTransaction(async () => {
+            const players = await db.collection(PLAYERS_COLLECTION).find({ channelId }, { session }).toArray();
+            archived = players.length;
+            if (archived === 0) return;
+
+            await db.collection(PLAYERS_HISTORY_COLLECTION).insertMany(
+                players.map(p => ({ ...p, seasonId, archivedAt })), { session }
+            );
+            await db.collection(PLAYERS_COLLECTION).deleteMany({ channelId }, { session });
+        });
+    } finally {
+        await session.endSession();
+    }
+    return archived > 0 ? seasonId : null;
+}
+
+// Én linje pr. spiller på en rangliste. Rækkerne skal være sorteret på feltet,
+// bedste først. Spillere med samme rating deler plads, og pladsen efter dem
+// springer tilsvarende over.
+export function formatRankingRows(rows, ratingField, names) {
+    let lastRating = null;
+    let rank = 0;
+    return rows.map((row, index) => {
+        if (row[ratingField] !== lastRating) rank = index + 1;
+        lastRating = row[ratingField];
+
+        const fire = "🔥".repeat(Math.floor(row.winningStreak / 5));
+        const poop = row.losingStreak >= 10 ? `💩` : "";
+        return `${rankPrefix(rank - 1)}${currentName(names, row.playerId, row.name)}: ${row[ratingField]} ${fire}${poop}`;
+    });
+}
+
+// Én linje pr. spiller med kampe, sejrsprocent og stime. Listen står alfabetisk
+// efter det navn der faktisk bliver vist, så sorteringen hører til her og ikke i
+// databasen.
+export function formatStatsRows(rows, names) {
+    return rows
+        .map(row => ({ ...row, shown: currentName(names, row.playerId, row.name) }))
+        .sort((a, b) => a.shown.localeCompare(b.shown))
+        .map(row => {
+            const matchesPlayed = row.wins + row.loses;
+            const winRate = matchesPlayed > 0 ? ((row.wins / matchesPlayed) * 100).toFixed(2) : 0;
+            let currentStreak = "-";
+            if (row.winningStreak > 0) currentStreak = `W${row.winningStreak}`;
+            else if (row.losingStreak > 0) currentStreak = `L${row.losingStreak}`;
+            return `${row.shown} - MP: ${matchesPlayed}, WR: ${winRate}%, Streak: ${currentStreak}`;
+        });
+}
+
+// Fordeler linjerne på så få beskeder som muligt uden at dele en linje: Discord
+// afviser en besked over 2000 tegn.
+export function splitIntoMessages(lines, limit = DISCORD_MESSAGE_LIMIT) {
+    const messages = [];
+    let current = [];
+    for (const line of lines) {
+        if (current.length > 0 && messageLength([...current, line].join('\n')) > limit) {
+            messages.push(current.join('\n'));
+            current = [];
+        }
+        current.push(line);
+    }
+    if (current.length > 0) messages.push(current.join('\n'));
+    return messages;
+}
+
+// Slutstillingen for en afsluttet sæson som kanalbeskeder: double-ranglisten
+// først, statistikken i sin egen besked bagefter.
+export function formatSeasonEnd(seasonId, rows, names) {
+    const byDouble = [...rows].sort((a, b) => b.doubleRanking - a.doubleRanking);
+    return [
+        ...splitIntoMessages([
+            `🏁 **Season ${seasonId} is over!** Season ${seasonId + 1} starts now, and everyone is back at 1000.`,
+            "",
+            `🏆 **Double Ranking — Season ${seasonId}** 🏆`,
+            "--------------------------------------",
+            ...formatRankingRows(byDouble, "doubleRanking", names)
+        ]),
+        ...splitIntoMessages([`📊 **Stats — Season ${seasonId}** 📊`, ...formatStatsRows(rows, names)])
+    ];
+}
+
+// Kanaler hvis sæson skifter af sig selv den 1. i måneden, som kommasepareret
+// liste af kanal-ID'er i wrangler.toml. Tom streng = ingen.
+function getMonthlyResetChannelIds(env) {
+    return (env.MONTHLY_RESET_CHANNEL_IDS ?? "").split(',').map(s => s.trim()).filter(Boolean);
+}
+
+// Klokkeslættet i København hvor sæsonen skifter den 1. i måneden.
+const MONTHLY_RESET_HOUR = 7;
+
+// Måneden (ÅÅÅÅ-MM) når det er den 1. i København og klokken er blevet
+// MONTHLY_RESET_HOUR, ellers null.
+export function monthlyResetMonth(now) {
+    const { dateKey, hour } = getCopenhagenParts(now);
+    return dateKey.endsWith("-01") && hour >= MONTHLY_RESET_HOUR ? dateKey.slice(0, 7) : null;
+}
+
+// Kører på hvert cron-tick og gør kun noget den 1. i måneden fra kl. 7. Det
+// første tick derefter skifter sæsonen; de senere er nye forsøg, hvis databasen
+// eller Discord ikke svarede.
+async function resetMonthlySeasons(env, now = new Date()) {
+    const channelIds = getMonthlyResetChannelIds(env);
+    if (!env.DISCORD_BOT_TOKEN || !env.MONGODB_URI || channelIds.length === 0) return;
+    if (!monthlyResetMonth(now)) return;
+
+    const client = await connectMongo(env);
+    try {
+        const db = client.db(DB_ELO_NAME);
+        for (const channelId of channelIds) await runMonthlyReset(client, db, env, channelId, now);
+    } finally {
+        await client.close();
+    }
+}
+
+// Sæsonskiftet for én kanal. Settings husker måneden, når skiftet er helt
+// færdigt: arkiveret OG annonceret. Et tick der dør midtvejs sætter ingen
+// markering, og det næste fortsætter hvor det slap: en sæson der er arkiveret i
+// dag bliver annonceret, ikke arkiveret én gang til. Det gælder også en sæson
+// admin selv har afsluttet med /reset-season samme dag.
+export async function runMonthlyReset(client, db, env, channelId, now) {
+    const month = monthlyResetMonth(now);
+    if (!month) return;
+
+    const settings = await db.collection(SETTINGS_COLLECTION).findOne({ channelId });
+    if (settings?.monthlyResetMonth === month) return;
+
+    const last = await db.collection(PLAYERS_HISTORY_COLLECTION)
+        .findOne({ channelId }, { sort: { seasonId: -1 }, projection: { seasonId: 1, archivedAt: 1 } });
+    const archivedToday = last && getCopenhagenParts(last.archivedAt).dateKey === getCopenhagenParts(now).dateKey;
+    // Arkivet stemples med tickets tidspunkt, så "arkiveret i dag" er samme dag
+    // for dette tick og for dem der kommer efter.
+    const seasonId = archivedToday ? last.seasonId : await archiveEloSeason(client, db, channelId, now);
+
+    // En tom rangliste har ingen sæson at afslutte og intet at annoncere.
+    if (seasonId !== null) {
+        const rows = await db.collection(PLAYERS_HISTORY_COLLECTION).find({ channelId, seasonId }).toArray();
+        const names = await fetchGuildDisplayNames(env, await fetchChannelGuildId(env, channelId));
+        for (const content of formatSeasonEnd(seasonId, rows, names)) {
+            const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "Authorization": `Bot ${env.DISCORD_BOT_TOKEN}` },
+                // Beskeden viser spillernes egne visningsnavne, og de skal ikke
+                // kunne pinge nogen.
+                body: JSON.stringify({ content, allowed_mentions: { parse: [] } })
+            });
+            if (!res.ok) throw new Error(`Discord afviste sæsonannonceringen (${res.status}): ${await res.text()}`);
+        }
+    }
+
+    await db.collection(SETTINGS_COLLECTION).updateOne(
+        { channelId }, { $set: { monthlyResetMonth: month } }, { upsert: true }
+    );
 }
 
 // --- Tilfældige hold ---
@@ -2977,10 +3097,9 @@ async function ingestWordleResults(env) {
     const messages = (await fetchWordleMessages(env)).filter(m => hasWordleResultLines(m.content));
     if (messages.length === 0) return;
 
-    const client = new MongoClient(env.MONGODB_URI, MONGO_TIMEOUTS);
+    const client = await connectMongo(env);
     let announcement = null;
     try {
-        await client.connect();
         const db = client.db(DB_ELO_NAME);
         await ensureWordleDayIndex(db);
 
