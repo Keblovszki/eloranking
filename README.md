@@ -231,22 +231,42 @@ landede i; cron-job har ikke noget.
 
 RNGdle er et terningspil i Discord. Hver spiller får **ét rul om dagen**: botten
 trækker et tilfældigt tal mellem 0 og 1.000.000 og giver point (EP) efter, hvor
-interessant tallet er. Point lægges sammen over tid til en fælles stilling.
+interessant tallet er. Point lægges sammen over sæsonen til en fælles stilling.
 
 | Kommando                        | Hvad den gør                                                     |
 | ------------------------------- | ---------------------------------------------------------------- |
 | `/roll`                         | Rul dagens tal. Ét pr. spiller pr. døgn.                         |
-| `/roll-ranking`                 | Den samlede EP-stilling for alle spillere.                       |
-| `/roll-ranking board:highest`   | De bedste enkeltrul nogensinde.                                  |
-| `/roll-ranking board:lowest`    | De dårligste enkeltrul nogensinde — hall of shame.               |
+| `/roll-ranking`                 | Sæsonens EP-stilling for alle spillere.                          |
+| `/roll-ranking board:highest`   | Sæsonens bedste enkeltrul.                                       |
+| `/roll-ranking board:lowest`    | Sæsonens dårligste enkeltrul — hall of shame.                    |
 | `/roll-ranking board:daily`     | Dagens felt indtil videre, bedste rul først.                     |
-| `/roll-stats`                   | En spillers samlede tal. Uden `player` er det dine egne.         |
+| `/roll-stats`                   | En spillers tal i sæsonen. Uden `player` er det dine egne.       |
 | `/roll-history`                 | En spillers rul ét for ét, nyeste først, med percentil.          |
 
 `board:highest` og `board:lowest` rangerer **rul**, ikke spillere, så den
 samme spiller kan fylde flere pladser. Begge er sorteret på EP, ikke på
 tallets størrelse — små tal som 0, 7 og 69 scorer skyhøjt og havner aldrig på
 `board:lowest`.
+
+#### Sæsoner
+
+`RNGDLE_SEASON_STARTS` i `wrangler.toml` er en kommasepareret liste af datoer
+(`ÅÅÅÅ-MM-DD`, København) hvor en ny sæson starter. Sæson 1 er alt før den første
+dato, og hver dato åbner den næste sæson:
+
+```toml
+RNGDLE_SEASON_STARTS = "2027-01-01"
+```
+
+Fra midnat den dag starter stillingen forfra på 0 EP. Der bliver ikke arkiveret
+eller slettet noget: rullene bliver liggende, og en sæson er de rul hvis dato
+falder i den. `/roll-ranking` og `/roll-stats` viser den igangværende sæson,
+`season:1` en bestemt sæson og `all-seasons:True` alle sæsoner lagt sammen.
+`board:daily` er dagens felt uanset sæson. Den første dag i en sæson siger
+dagsannonceringen at en ny sæson er startet, og hvordan den forrige kan ses.
+
+Rekorderne, percentilen på et rul og `/roll-history` følger ikke sæsonen: de
+måles stadig mod alle rul i kanalen.
 
 `/roll-history` viser hele forløbet i stedet for kun toppen og bunden: hver
 linje er ét rul med dato, tal, tier, EP og hvor rullet ligger i forhold til
@@ -261,7 +281,7 @@ Sæt `RNGDLE_CHANNEL_ID` i `wrangler.toml` til ID'et på den kanal, spillet skal
 køre i. RNGdle-kommandoerne virker **kun** der, og de øvrige kommandoer virker
 **alle andre steder end** der — Elo-ranglisten scopes på kanal, så de to ting
 skal holdes adskilt. Hver dag kl. 16:00 (København) annoncerer botten dagens
-tre bedste rul med percentil, de rekorder dagen satte, og den samlede stilling.
+tre bedste rul med percentil, de rekorder dagen satte, og sæsonens stilling.
 Kun podiet og rekordholderne bliver pinget — der er ingen liste over alle dagens
 deltagere. Beskeden måles som helhed mod Discords 2000 tegn: bliver den for
 lang, skæres stillingen nedefra én række ad gangen, indtil den passer. Det

@@ -11,6 +11,11 @@ RNGDLE_CHANNEL_ID = "1536627129691938846"
 # they are left out of the standings, and the bot denies them write access to the
 # channel. Empty = nobody is banned. Deploy after changing.
 RNGDLE_BANNED_IDS = ""
+# Kommaseparerede datoer (ÅÅÅÅ-MM-DD, København) hvor en ny RNGdle-sæson starter.
+# Sæson 1 er alt før den første dato. Stillingen starter forfra på datoen, og de
+# tidligere sæsoner kan stadig ses med /roll-ranking season:<nummer>. Tilføj en
+# dato for at starte endnu en sæson. Tom = én sæson. Deploy efter ændring.
+RNGDLE_SEASON_STARTS = "2027-01-01"
 
 # Kanalen hvor Wordle-appen poster gruppens dagsresultat. Tom = Wordle-ranglisten
 # er slået helt fra.

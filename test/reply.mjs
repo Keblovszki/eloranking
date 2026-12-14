@@ -15,6 +15,7 @@ import {
     teamPairKey, normalizeTeamName, teamHeading,
     makePercentileLookup, formatPercentileShort, formatRngdleHistory, rngdleHistoryPage,
     recordsForDay, formatRngdleDayResult, fitRngdleAnnouncement,
+    getRngdleSeasonStarts, rngdleSeasonAt, rngdleSeasonFilter, pickRngdleSeason, formatRngdleDayTitle,
     seasonAt, countRandomTeams, formatRandomTeams, resolvedUser,
     computeTeamStats, formatTeamStats, formatPlayerTeamStats, teamStatsScope, seasonGameIdFilter,
     helpMessage, betTeamChoices, betMatchChoices, resultScoreChoices, commandErrorReply
@@ -344,34 +345,85 @@ check('ingen tidligere rul giver ingen rekorder', recordsForDay([dayRoll('anna',
     const lastSection = content => content.split('\n\n').at(-1).split('\n');
 
     const { standings, sections } = scenario(20);
-    const content = fitRngdleAnnouncement(sections, standings);
+    const content = fitRngdleAnnouncement(sections, standings, 'season 2');
     check('den samlede besked holder sig under Discords grænse', length(content) <= 2000, true);
     check('der er ingen deltagerliste', content.includes('Participants today'), false);
 
     // Med en lavere grænse skæres stillingen nedefra.
-    const limit = length(fitRngdleAnnouncement(sections, standings, 100000)) - 200;
-    const cut = fitRngdleAnnouncement(sections, standings, limit);
+    const limit = length(fitRngdleAnnouncement(sections, standings, 'season 2', 100000)) - 200;
+    const cut = fitRngdleAnnouncement(sections, standings, 'season 2', limit);
     const board = lastSection(cut);
     check('den skårne besked holder sig under grænsen', length(cut) <= limit, true);
-    check('stillingen er stadig med, skåret nedefra', board[0], '🏅 **All-time RNGdle leaderboard** 🏅');
+    check('stillingen er stadig med, skåret nedefra', board[0], '🏅 **RNGdle leaderboard — season 2** 🏅');
     check('den bedste står øverst', board[2].startsWith('🥇Spillernavn-nummer-0000'), true);
     check('halelinjen tæller de skårne', board.at(-1), `…and ${20 - (board.length - 3)} more`);
     check('der blev rent faktisk skåret', board.length - 3 < 15, true);
     check('én række mere ville ikke have passet',
-        length(fitRngdleAnnouncement(sections, standings, limit + 1000)) > limit, true);
+        length(fitRngdleAnnouncement(sections, standings, 'season 2', limit + 1000)) > limit, true);
 
     // Er der plads, vises stillingen som altid — loftet på 15 og en halelinje.
-    const roomy = fitRngdleAnnouncement(sections.slice(0, 2), standings);
+    const roomy = fitRngdleAnnouncement(sections.slice(0, 2), standings, 'season 2');
     check('med plads nok skæres intet ud over det faste loft', lastSection(roomy).length, 2 + 15 + 1);
 
     // Selv en dag med 100 spillere holder sig under grænsen.
     const big = scenario(100);
-    check('100 spillere holder sig under grænsen', length(fitRngdleAnnouncement(big.sections, big.standings)) <= 2000, true);
+    check('100 spillere holder sig under grænsen', length(fitRngdleAnnouncement(big.sections, big.standings, 'season 2')) <= 2000, true);
 
     // Kan ikke én række få plads, udgår stillingen, og sektionerne falder bagfra.
-    const tight = fitRngdleAnnouncement(sections, standings, length(sections.slice(0, 2).join('\n\n')) + 5);
+    const tight = fitRngdleAnnouncement(sections, standings, 'season 2', length(sections.slice(0, 2).join('\n\n')) + 5);
     check('uden plads til stillingen står podiet tilbage', tight, sections.slice(0, 2).join('\n\n'));
-    check('uden stilling falder vi tilbage til sektionerne', fitRngdleAnnouncement(sections, [], 100000), sections.join('\n\n'));
+    check('uden stilling falder vi tilbage til sektionerne', fitRngdleAnnouncement(sections, [], 'season 2', 100000), sections.join('\n\n'));
+}
+
+// --- RNGdle-sæsoner ---
+
+// En sæson er rullene mellem to startdatoer. Nytårsaften hører til sæson 1,
+// nytårsdag til sæson 2, og rullene selv bliver ikke rørt.
+{
+    const env = { RNGDLE_SEASON_STARTS: ' 2028-01-01, 2027-01-01 ' };
+    const starts = getRngdleSeasonStarts(env);
+    check('startdatoerne trimmes og sorteres', starts, ['2027-01-01', '2028-01-01']);
+    check('uden startdatoer er der ingen', getRngdleSeasonStarts({}), []);
+
+    check('nytårsaften er stadig sæson 1', rngdleSeasonAt('2026-12-31', starts), 1);
+    check('nytårsdag åbner sæson 2', rngdleSeasonAt('2027-01-01', starts), 2);
+    check('den sidste startdato åbner den sidste sæson', rngdleSeasonAt('2028-06-01', starts), 3);
+    check('uden startdatoer er alt sæson 1', rngdleSeasonAt('2027-01-01', []), 1);
+
+    check('første sæson slutter før den første startdato',
+        rngdleSeasonFilter(1, starts), { dateKey: { $lt: '2027-01-01' } });
+    check('en sæson i midten har begge grænser',
+        rngdleSeasonFilter(2, starts), { dateKey: { $gte: '2027-01-01', $lt: '2028-01-01' } });
+    check('den igangværende sæson er åben fremad',
+        rngdleSeasonFilter(3, starts), { dateKey: { $gte: '2028-01-01' } });
+    check('alle sæsoner filtrerer ikke på dato', rngdleSeasonFilter(null, starts), {});
+    check('en enkelt sæson uden startdatoer filtrerer ikke på dato', rngdleSeasonFilter(1, []), {});
+
+    const option = (name, value) => ({ name, value });
+    check('uden valg er det den igangværende sæson', pickRngdleSeason(undefined, env, '2027-03-01'), {
+        label: 'season 2', during: ' in season 2', ongoing: true,
+        filter: { dateKey: { $gte: '2027-01-01', $lt: '2028-01-01' } }
+    });
+    check('en tidligere sæson kan vælges', pickRngdleSeason([option('season', 1)], env, '2027-03-01'), {
+        label: 'season 1', during: ' in season 1', ongoing: false,
+        filter: { dateKey: { $lt: '2027-01-01' } }
+    });
+    check('alle sæsoner kan lægges sammen', pickRngdleSeason([option('all-seasons', true)], env, '2027-03-01'), {
+        label: 'all seasons', during: '', ongoing: true, filter: {}
+    });
+    check('en sæson der ikke er startet endnu findes ikke',
+        pickRngdleSeason([option('season', 3)], env, '2027-03-01').error,
+        'There is no RNGdle season **3**. The current season is **2**.');
+    check('season og all-seasons kan ikke kombineres',
+        pickRngdleSeason([option('season', 1), option('all-seasons', true)], env, '2027-03-01').error,
+        'Pick either **season** or **all-seasons**, not both.');
+
+    check('en almindelig dag har kun overskriften',
+        formatRngdleDayTitle('2027-01-02', starts), '🎲 **RNGdle Result of the Day** 🎲');
+    check('sæsonens første dag siger at stillingen er startet forfra', formatRngdleDayTitle('2027-01-01', starts).split('\n'), [
+        '🎲 **RNGdle Result of the Day** 🎲',
+        '🏁 **Season 2 starts today** — everyone is back at 0 EP. See how season 1 ended with **/roll-ranking season:1**.'
+    ]);
 }
 
 // Tilfældige hold: parret tælles uanset rækkefølge og uanset hvilket hold det

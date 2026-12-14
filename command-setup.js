@@ -26,21 +26,29 @@ const ALL_COMMANDS = [
         name: "roll-ranking",
         description: "RNGdle: see the leaderboards",
         type: 1,
-        options: [{
-            name: "board", description: "Which leaderboard to see (default: all-time EP)", type: 3, required: false,
-            choices: [
-                { name: "All-time EP", value: "all-time" },
-                { name: "Highest rolls ever", value: "highest" },
-                { name: "Lowest rolls ever", value: "lowest" },
-                { name: "Today", value: "daily" }
-            ]
-        }]
+        options: [
+            {
+                name: "board", description: "Which leaderboard to see (default: EP standings)", type: 3, required: false,
+                choices: [
+                    { name: "EP standings", value: "standings" },
+                    { name: "Highest rolls", value: "highest" },
+                    { name: "Lowest rolls", value: "lowest" },
+                    { name: "Today", value: "daily" }
+                ]
+            },
+            { name: "season", description: "A specific season (default: the current one)", type: 4, required: false, min_value: 1 },
+            { name: "all-seasons", description: "Count every season together", type: 5, required: false }
+        ]
     },
     {
         name: "roll-stats",
         description: "RNGdle: see a player's stats",
         type: 1,
-        options: [{ name: "player", description: "Whose stats to see (default: yourself)", type: 6, required: false }]
+        options: [
+            { name: "player", description: "Whose stats to see (default: yourself)", type: 6, required: false },
+            { name: "season", description: "A specific season (default: the current one)", type: 4, required: false, min_value: 1 },
+            { name: "all-seasons", description: "Count every season together", type: 5, required: false }
+        ]
     },
     {
         name: "roll-history",
