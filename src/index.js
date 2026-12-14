@@ -385,48 +385,54 @@ async function runCommand(interaction, env, ctx, colo) {
 
             case "roll-ranking": {
                 const banned = getBannedRngdleIds(env);
-                const board = options?.find(o => o.name === "board")?.value ?? "all-time";
+                const board = options?.find(o => o.name === "board")?.value ?? "standings";
+                const { dateKey } = getCopenhagenParts(new Date());
+                const season = pickRngdleSeason(options, env, dateKey);
+                if (season.error) return respondEphemeral(season.error);
                 const rollNames = await fetchGuildDisplayNames(env, guild_id);
+                const nobodyRolled = `Nobody has rolled${season.during} yet.${season.ongoing ? " Use **/roll** to start." : ""}`;
 
                 if (board === "lowest") {
-                    const worst = await getRngdleLowestRolls(db, channel_id, banned);
+                    const worst = await getRngdleLowestRolls(db, channel_id, banned, season.filter);
                     return respondEphemeral(
-                        formatRngdleLowest(withCurrentNames(worst, rollNames)) ?? "Nobody has rolled yet. Use **/roll** to start."
+                        formatRngdleLowest(withCurrentNames(worst, rollNames), season.label) ?? nobodyRolled
                     );
                 }
                 if (board === "highest") {
-                    const best = await getRngdleHighestRolls(db, channel_id, banned);
+                    const best = await getRngdleHighestRolls(db, channel_id, banned, season.filter);
                     return respondEphemeral(
-                        formatRngdleHighest(withCurrentNames(best, rollNames)) ?? "Nobody has rolled yet. Use **/roll** to start."
+                        formatRngdleHighest(withCurrentNames(best, rollNames), season.label) ?? nobodyRolled
                     );
                 }
+                // Dagens felt er i dag uanset sæson, så valget af sæson gør ingen forskel her.
                 if (board === "daily") {
-                    const { dateKey } = getCopenhagenParts(new Date());
                     const todays = await getRngdleDailyRolls(db, channel_id, banned, dateKey);
                     return respondEphemeral(
                         formatRngdleDaily(withCurrentNames(todays, rollNames), dateKey) ?? "Nobody has rolled today yet. Use **/roll** to start."
                     );
                 }
 
-                const standings = await getRngdleStandings(db, channel_id, banned);
+                const standings = await getRngdleStandings(db, channel_id, banned, season.filter);
                 return respondEphemeral(
-                    formatRngdleLeaderboard(withCurrentNames(standings, rollNames, e => e._id)) ?? "Nobody has rolled yet. Use **/roll** to start."
+                    formatRngdleLeaderboard(withCurrentNames(standings, rollNames, e => e._id), season.label) ?? nobodyRolled
                 );
             }
 
             case "roll-stats": {
                 const banned = getBannedRngdleIds(env);
                 const targetId = options?.find(o => o.name === "player")?.value ?? id;
-                const stats = await getRngdlePlayerStats(db, channel_id, targetId, banned);
+                const season = pickRngdleSeason(options, env, getCopenhagenParts(new Date()).dateKey);
+                if (season.error) return respondEphemeral(season.error);
+                const stats = await getRngdlePlayerStats(db, channel_id, targetId, banned, season.filter);
                 if (!stats) {
                     return respondEphemeral(targetId === id
-                        ? "You haven't rolled yet. Use **/roll** to start."
-                        : "That player hasn't rolled yet.");
+                        ? `You have no rolls${season.during}.${season.ongoing ? " Use **/roll** to start." : ""}`
+                        : `That player has no rolls${season.during}.`);
                 }
                 const statsNames = await fetchGuildDisplayNames(env, guild_id);
                 return respondEphemeral(formatRngdlePlayerStats({
                     ...stats, name: currentName(statsNames, targetId, stats.name)
-                }));
+                }, season.label));
             }
 
             case "roll-history": {
@@ -1252,7 +1258,7 @@ export function helpMessage(env) {
         (env.RNGDLE_CHANNEL_ID
             ? `Over in <#${env.RNGDLE_CHANNEL_ID}> you get one roll a day with **/roll** — a random number scored on how interesting it is.\n`
             : `One roll a day with **/roll** — a random number scored on how interesting it is.\n`) +
-        `**/roll-ranking** shows the all-time EP standings — pick **board** for the highest or lowest rolls ever, or today's field.\n` +
+        `**/roll-ranking** shows the season's EP standings — pick **season** for a past one, **board** for the highest or lowest rolls or today's field.\n` +
         `**/roll-stats** shows a player's rolls, EP, wins, best and lowest roll, and biggest badge.\n` +
         `**/roll-history** lists a player's rolls newest first, each ranked against every roll ever.\n\n` +
         "**WORDLE**\n" +
@@ -1684,6 +1690,54 @@ function getBannedRngdleIds(env) {
     return new Set((env.RNGDLE_BANNED_IDS ?? "").split(',').map(s => s.trim()).filter(Boolean));
 }
 
+// Datoerne (ÅÅÅÅ-MM-DD, København) hvor en ny RNGdle-sæson starter, som
+// kommasepareret liste i wrangler.toml. Rullene bliver liggende: en sæson er
+// bare de rul hvis dateKey falder mellem to startdatoer, så der er intet at
+// arkivere og intet der skal køre ved midnat.
+export function getRngdleSeasonStarts(env) {
+    return (env.RNGDLE_SEASON_STARTS ?? "").split(',').map(s => s.trim()).filter(Boolean).sort();
+}
+
+// Sæson 1 løber til den første startdato, og hver startdato åbner den næste.
+export function rngdleSeasonAt(dateKey, seasonStarts) {
+    return seasonStarts.filter(start => start <= dateKey).length + 1;
+}
+
+// Mongo-filter på dateKey for rullene i én sæson. seasonId null betyder alle sæsoner.
+export function rngdleSeasonFilter(seasonId, seasonStarts) {
+    if (seasonId === null) return {};
+    const from = seasonStarts[seasonId - 2];
+    const before = seasonStarts[seasonId - 1];
+    if (!from && !before) return {};
+    return { dateKey: { ...(from ? { $gte: from } : {}), ...(before ? { $lt: before } : {}) } };
+}
+
+function rngdleSeasonLabel(seasonId) {
+    return seasonId === null ? "all seasons" : `season ${seasonId}`;
+}
+
+// Hvilken periode en RNGdle-kommando spørger til: den valgte sæson, alle
+// sæsoner, eller den igangværende når intet er valgt. Giver { error } når
+// valget ikke kan lade sig gøre.
+export function pickRngdleSeason(options, env, dateKey) {
+    const seasonStarts = getRngdleSeasonStarts(env);
+    const current = rngdleSeasonAt(dateKey, seasonStarts);
+    const all = options?.find(o => o.name === "all-seasons")?.value === true;
+    const picked = options?.find(o => o.name === "season")?.value;
+    if (all && picked !== undefined) return { error: "Pick either **season** or **all-seasons**, not both." };
+    if (picked !== undefined && (picked < 1 || picked > current)) {
+        return { error: `There is no RNGdle season **${picked}**. The current season is **${current}**.` };
+    }
+
+    const seasonId = all ? null : (picked ?? current);
+    return {
+        label: rngdleSeasonLabel(seasonId),
+        during: seasonId === null ? "" : ` in season ${seasonId}`,
+        ongoing: seasonId === null || seasonId === current,
+        filter: rngdleSeasonFilter(seasonId, seasonStarts)
+    };
+}
+
 // Discord-tilladelser er ét bitfelt sendt som streng. Vi nægter både SEND_MESSAGES
 // og SEND_MESSAGES_IN_THREADS, så en bandlyst ikke bare kan poste i en tråd i stedet.
 const RNGDLE_DENY_WRITE_BITS = ((1n << 11n) | (1n << 38n)).toString();
@@ -1985,11 +2039,12 @@ function rngdleBadgesRow(number) {
     }];
 }
 
-// Den samlede stilling: summér EP pr. spiller på tværs af alle dage. Rullene er
+// Stillingen: summér EP pr. spiller på tværs af sæsonens dage. Rullene er
 // kilden til sandheden, så stillingen kan altid regnes forfra og kan ikke komme
 // ud af trit med dem — også dagssejrene, som ellers skulle vedligeholdes separat.
-async function getRngdleStandings(db, channelId, bannedIds) {
-    const match = { channelId };
+// seasonFilter kommer fra rngdleSeasonFilter; uden det tælles alle sæsoner.
+async function getRngdleStandings(db, channelId, bannedIds, seasonFilter = {}) {
+    const match = { channelId, ...seasonFilter };
     if (bannedIds?.size) match.playerId = { $nin: [...bannedIds] };
 
     return db.collection(RNGDLE_ROLLS_COLLECTION).aggregate([
@@ -2022,12 +2077,12 @@ async function getRngdleStandings(db, channelId, bannedIds) {
     ]).toArray();
 }
 
-// De dårligste enkeltrul nogensinde. Her rangeres RULLENE, ikke spillerne — samme
+// De dårligste enkeltrul i perioden. Her rangeres RULLENE, ikke spillerne — samme
 // spiller kan sagtens ligge på flere pladser, det er hele pointen med en hall of
 // shame. Bemærk at lave TAL ikke hører hjemme her: 0, 7 og 69 scorer skyhøjt.
 // Ældste rul først ved lige EP, så listen ikke hopper rundt mellem to kald.
-async function getRngdleLowestRolls(db, channelId, bannedIds) {
-    const match = { channelId };
+async function getRngdleLowestRolls(db, channelId, bannedIds, seasonFilter = {}) {
+    const match = { channelId, ...seasonFilter };
     if (bannedIds?.size) match.playerId = { $nin: [...bannedIds] };
 
     return db.collection(RNGDLE_ROLLS_COLLECTION)
@@ -2108,10 +2163,10 @@ export function makePercentileLookup(distribution) {
     };
 }
 
-// De bedste enkeltrul nogensinde — samme princip som ovenfor, bare vendt om.
+// De bedste enkeltrul i perioden — samme princip som ovenfor, bare vendt om.
 // Her rangeres RULLENE, ikke spillerne, og listen er sorteret på EP, ikke tal.
-async function getRngdleHighestRolls(db, channelId, bannedIds) {
-    const match = { channelId };
+async function getRngdleHighestRolls(db, channelId, bannedIds, seasonFilter = {}) {
+    const match = { channelId, ...seasonFilter };
     if (bannedIds?.size) match.playerId = { $nin: [...bannedIds] };
 
     return db.collection(RNGDLE_ROLLS_COLLECTION)
@@ -2137,17 +2192,17 @@ async function getRngdleDailyRolls(db, channelId, bannedIds, dateKey) {
 // derfra og kan ikke komme ud af trit. Bandlyste behandles som havde de ikke rullet
 // — helt som i stillingen, hvor de filtreres væk. Returnerer null, hvis spilleren
 // ikke har rullet (eller er bandlyst), så kaldstedet kan vise en pæn besked.
-async function getRngdlePlayerStats(db, channelId, playerId, bannedIds) {
+async function getRngdlePlayerStats(db, channelId, playerId, bannedIds, seasonFilter = {}) {
     if (bannedIds?.has(playerId)) return null;
     const col = db.collection(RNGDLE_ROLLS_COLLECTION);
 
-    const rolls = await col.find({ channelId, playerId }).sort({ rolledAt: 1 }).toArray();
+    const rolls = await col.find({ channelId, playerId, ...seasonFilter }).sort({ rolledAt: 1 }).toArray();
     if (!rolls.length) return null;
 
     // Dagssejre kræver dagens bedste rul på tværs af ALLE (ikke-bandlyste) spillere,
     // ikke bare denne ene — derfor et separat opslag. Deler man dagen, vinder begge,
     // præcis som i den samlede stilling.
-    const dayMatch = { channelId };
+    const dayMatch = { channelId, ...seasonFilter };
     if (bannedIds?.size) dayMatch.playerId = { $nin: [...bannedIds] };
     const dayMaxima = await col.aggregate([
         { $match: dayMatch },
@@ -2222,8 +2277,8 @@ function rankPrefix(i) {
     return i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `${i + 1}. `;
 }
 
-function formatRngdleLeaderboard(standings, limit = RNGDLE_LEADERBOARD_LIMIT) {
-    return formatRngdleBoard("🏅 **All-time RNGdle leaderboard** 🏅", standings, (t, i) => {
+function formatRngdleLeaderboard(standings, seasonLabel, limit = RNGDLE_LEADERBOARD_LIMIT) {
+    return formatRngdleBoard(`🏅 **RNGdle leaderboard — ${seasonLabel}** 🏅`, standings, (t, i) => {
         const days = `${t.days} ${t.days === 1 ? 'day' : 'days'}`;
         const wins = `${t.wins} ${t.wins === 1 ? 'win' : 'wins'}`;
         return `${rankPrefix(i)}${t.name} — **${t.totalEp.toLocaleString()} EP** (${days}, ${wins}, best ${t.best.toLocaleString()})`;
@@ -2235,11 +2290,11 @@ function formatRngdleLeaderboard(standings, limit = RNGDLE_LEADERBOARD_LIMIT) {
 // den skæres først: én række ad gangen nedefra. Rækker det ikke, falder
 // sektionerne bagfra, så podiet er det sidste der står tilbage. Halelinjen
 // fortæller hvor mange rækker der blev skåret.
-export function fitRngdleAnnouncement(sections, standings, limit = DISCORD_MESSAGE_LIMIT) {
+export function fitRngdleAnnouncement(sections, standings, seasonLabel, limit = DISCORD_MESSAGE_LIMIT) {
     const fits = content => messageLength(content) <= limit;
 
     for (let rows = Math.min(RNGDLE_LEADERBOARD_LIMIT, standings.length); rows >= 1; rows--) {
-        const content = [...sections, formatRngdleLeaderboard(standings, rows)].join('\n\n');
+        const content = [...sections, formatRngdleLeaderboard(standings, seasonLabel, rows)].join('\n\n');
         if (fits(content)) return content;
     }
     for (let kept = sections.length; kept >= 1; kept--) {
@@ -2251,14 +2306,14 @@ export function fitRngdleAnnouncement(sections, standings, limit = DISCORD_MESSA
 
 // Forespørgslen henter allerede kun RNGDLE_LEADERBOARD_LIMIT rul, så der er aldrig
 // et "…and N more" at vise her — listen ER de værste, ikke en afkortning af dem.
-function formatRngdleLowest(rolls) {
-    return formatRngdleBoard("🗑️ **All-time lowest rolls** 🗑️", rolls, (r, i) =>
+function formatRngdleLowest(rolls, seasonLabel) {
+    return formatRngdleBoard(`🗑️ **Lowest rolls — ${seasonLabel}** 🗑️`, rolls, (r, i) =>
         `${i + 1}. ${r.name} — 🎲 **${r.number}** ${tierEmoji(r.tier)} **${r.ep.toLocaleString()} EP** (${r.dateKey})`
     );
 }
 
-function formatRngdleHighest(rolls) {
-    return formatRngdleBoard("👑 **All-time highest rolls** 👑", rolls, (r, i) =>
+function formatRngdleHighest(rolls, seasonLabel) {
+    return formatRngdleBoard(`👑 **Highest rolls — ${seasonLabel}** 👑`, rolls, (r, i) =>
         `${i + 1}. ${r.name} — 🎲 **${r.number}** ${tierEmoji(r.tier)} **${r.ep.toLocaleString()} EP** (${r.dateKey})`
     );
 }
@@ -2269,11 +2324,11 @@ function formatRngdleDaily(rolls, dateKey) {
     );
 }
 
-function formatRngdlePlayerStats(s) {
+function formatRngdlePlayerStats(s, seasonLabel) {
     const wins = `${s.wins} ${s.wins === 1 ? 'win' : 'wins'}`;
     const rolls = `${s.rolls} ${s.rolls === 1 ? 'roll' : 'rolls'}`;
     const lines = [
-        `📊 **RNGdle stats — ${s.name}** 📊`,
+        `📊 **RNGdle stats — ${s.name} — ${seasonLabel}** 📊`,
         "--------------------------------------",
         `🎲 Rolls: **${rolls}**   🏆 Daily wins: **${wins}**`,
         `💰 Total EP: **${s.totalEp.toLocaleString()}**`,
@@ -2365,6 +2420,17 @@ function formatStatRoll(label, r) {
     return `${label}: 🎲 **${r.number}** ${tierEmoji(r.tier)} **${r.ep.toLocaleString()} EP** (${r.dateKey})`;
 }
 
+// Overskriften på dagsannonceringen. På en sæsons første dag siger den også at
+// stillingen er startet forfra, og hvor den forrige sæsons kan ses.
+export function formatRngdleDayTitle(dateKey, seasonStarts) {
+    const title = `🎲 **RNGdle Result of the Day** 🎲`;
+    if (!seasonStarts.includes(dateKey)) return title;
+
+    const seasonId = rngdleSeasonAt(dateKey, seasonStarts);
+    return `${title}\n🏁 **Season ${seasonId} starts today** — everyone is back at 0 EP. ` +
+        `See how season ${seasonId - 1} ended with **/roll-ranking season:${seasonId - 1}**.`;
+}
+
 // Kårer dagens vinder kl. 16 i København. Læser dagens rul fra databasen — der er
 // ingen beskeder at fortolke længere, så der er heller ikke noget at snyde med.
 async function announceRngdleWinner(env) {
@@ -2374,6 +2440,8 @@ async function announceRngdleWinner(env) {
     if (parts.hour !== 16) return;
 
     const banned = getBannedRngdleIds(env);
+    const seasonStarts = getRngdleSeasonStarts(env);
+    const seasonId = rngdleSeasonAt(parts.dateKey, seasonStarts);
     const client = await connectMongo(env);
     let sections, standings;
     try {
@@ -2389,14 +2457,17 @@ async function announceRngdleWinner(env) {
             getRngdleRecordsBefore(db, env.RNGDLE_CHANNEL_ID, banned, parts.dateKey)
         ]);
         sections = [
-            `🎲 **RNGdle Result of the Day** 🎲`,
+            formatRngdleDayTitle(parts.dateKey, seasonStarts),
             ...formatRngdleDayResult(todays, makePercentileLookup(distribution), recordsForDay(todays, before))
         ];
 
         // Cron'en har ingen interaktion at læse guild-id'et af, så det slås op på
         // kanalen. Mislykkes det, får stillingen bare de gemte navne.
         const names = await fetchGuildDisplayNames(env, await fetchChannelGuildId(env, env.RNGDLE_CHANNEL_ID));
-        standings = withCurrentNames(await getRngdleStandings(db, env.RNGDLE_CHANNEL_ID, banned), names, e => e._id);
+        standings = withCurrentNames(
+            await getRngdleStandings(db, env.RNGDLE_CHANNEL_ID, banned, rngdleSeasonFilter(seasonId, seasonStarts)),
+            names, e => e._id
+        );
     } finally {
         await client.close();
     }
@@ -2405,7 +2476,7 @@ async function announceRngdleWinner(env) {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": `Bot ${env.DISCORD_BOT_TOKEN}` },
         body: JSON.stringify({
-            content: fitRngdleAnnouncement(sections, standings),
+            content: fitRngdleAnnouncement(sections, standings, rngdleSeasonLabel(seasonId)),
             // Stillingen viser brugernes egne visningsnavne. "users" lader
             // podiets og rekordernes mentions pinge, men et navn der indeholder @everyone
             // eller en rolle kan ikke udløse et ping.
