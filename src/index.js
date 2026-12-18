@@ -828,8 +828,11 @@ async function runCommand(interaction, env, ctx, colo) {
                 return respondEphemeral("Betting just closed for that match.");
             case "reroll":
                 // Blander de 4 spillere i en igangværende random double om til nye hold.
+                // bettingClosed sættes af den første /result og bliver stående, også
+                // efter /reject og /undo-result. Så kan holdene ikke blandes om på en
+                // kamp der allerede er spillet.
                 const rrGame = await db.collection(GAMES_COLLECTION).findOne({
-                    status: "started", type: "double", isRandom: true, channelId: channel_id,
+                    status: "started", type: "double", isRandom: true, channelId: channel_id, bettingClosed: { $ne: true },
                     $or: [{ playerId1: id }, { playerId2: id }, { playerId3: id }, { playerId4: id }]
                 });
                 if (!rrGame) return respond("You have no teams to reroll. **/reroll** only works on a started game created with **/play**, and only before a result is reported.");
@@ -853,7 +856,7 @@ async function runCommand(interaction, env, ctx, colo) {
                 // rerollCount i filteret gør skrivningen atomisk: rammer to spillere
                 // /reroll samtidig, er der kun én der vinder.
                 const rrUpdated = await db.collection(GAMES_COLLECTION).findOneAndUpdate(
-                    { _id: rrGame._id, status: "started", rerollCount: rrGame.rerollCount },
+                    { _id: rrGame._id, status: "started", rerollCount: rrGame.rerollCount, bettingClosed: { $ne: true } },
                     { $set: {
                             playerName1: rrP1.name, playerId1: rrP1.playerId, playerName2: rrP2.name, playerId2: rrP2.playerId,
                             playerName3: rrP3.name, playerId3: rrP3.playerId, playerName4: rrP4.name, playerId4: rrP4.playerId,
@@ -1095,7 +1098,7 @@ async function runCommand(interaction, env, ctx, colo) {
                 // Atomically claim the game so concurrent /accept calls can't commit the result twice.
                 const aGame = await db.collection(GAMES_COLLECTION).findOneAndUpdate(
                     { status: "result", channelId: channel_id, $or: [{ playerId1: id }, { playerId2: id }, { playerId3: id }, { playerId4: id }] },
-                    { $set: { status: "ended" } },
+                    { $set: { status: "ended", acceptedAt: new Date() } },
                     { returnDocument: "before" }
                 );
                 if (!aGame) return respond(await explainMissingResult(db, channel_id, "accept"));
@@ -1122,6 +1125,7 @@ async function runCommand(interaction, env, ctx, colo) {
                 // rundture — og fire steder hvor det ene hold kunne nå at få point uden
                 // at det andet gjorde, hvis kaldet døde undervejs.
                 const accOps = [];
+                const accSettled = [];
                 accTeams.forEach((teamIds, index) => {
                     const diff = index === 0 ? t1Diff : t2Diff;
                     const score = index === 0 ? aGame.team1Score : aGame.team2Score;
@@ -1132,6 +1136,10 @@ async function runCommand(interaction, env, ctx, colo) {
                             filter: { playerId: pid, channelId: channel_id },
                             update: buildRatingUpdate(accField, diff, score)
                         }});
+                        accSettled.push({
+                            playerId: pid, diff, score,
+                            winningStreak: p.winningStreak ?? 0, losingStreak: p.losingStreak ?? 0
+                        });
                         if (!isAccBlind) accMessage += `Updated ${accLabel} for ${p.name}: ${p[accField]} -> ${p[accField] + diff} (${diff})\n`;
                     }
                 });
@@ -1140,10 +1148,131 @@ async function runCommand(interaction, env, ctx, colo) {
                 // Kun væddemålslinjerne nævner holdnavne, og de fleste kampe har
                 // ingen væddemål — så opslaget springes over når der ikke er nogen.
                 const accTeamNames = aGame.bets?.length ? await getGameTeamNames(db, channel_id, aGame) : null;
-                const betSummary = await settleBets(db, aGame, t1Diff, t2Diff, channel_id, isAccBlind, accTeamNames);
+                const { summary: betSummary, payouts: betPayouts } =
+                    await settleBets(db, aGame, t1Diff, t2Diff, channel_id, isAccBlind, accTeamNames);
                 if (betSummary) accMessage += `\n${betSummary}`;
 
+                // Det /undo-result skal trække tilbage. Skrives først når pointene er
+                // flyttet: en afregning der mangler, kan /undo-result afvise, mens en der
+                // nævner point som aldrig blev flyttet, ville trække dem fra alligevel.
+                await db.collection(GAMES_COLLECTION).updateOne(
+                    { _id: aGame._id },
+                    { $set: { settlement: { field: accField, players: accSettled, bets: betPayouts, isBlind: isAccBlind } } }
+                );
+
                 return respond(accMessage);
+
+            // Fortryder spillerens senest accepterede kamp: pointene, sejre og
+            // nederlag, streaks og væddemål trækkes tilbage, og kampen står igen
+            // som startet, så det rigtige resultat kan indberettes.
+            case "undo-result": {
+                const games = db.collection(GAMES_COLLECTION);
+                const players = db.collection(PLAYERS_COLLECTION);
+                const refuse = msg => ({ refused: msg });
+
+                // Alt fra opslagene til tilbageføringen sker i én transaktion. Kampen
+                // bliver først synlig som startet sammen med pointene, så den ikke kan
+                // accepteres igen med de gamle point stadig givet, og et sæsonskifte
+                // undervejs giver en skrivekonflikt i stedet for at slette de spillere
+                // pointene skulle tilbage til.
+                const undo = async session => {
+                    const uGame = await games.findOne(
+                        { status: "ended", channelId: channel_id, ...involving([id]) },
+                        { sort: { acceptedAt: -1, _id: -1 }, session }
+                    );
+                    if (!uGame) return refuse("You have no accepted game to undo.");
+                    if (!uGame.acceptedAt) return refuse("Your last game was accepted before **/undo-result** existed, so it can't be undone.");
+                    if (!uGame.settlement) return refuse("The points for your last game were never fully recorded, so it can't be undone.");
+
+                    const uIds = gamePlayerIds(uGame);
+                    // Hvem i kampen der står i vejen, med den der skrev /undo-result først.
+                    const blocker = other => [id, ...uIds].find(pid => gamePlayerIds(other).includes(pid));
+                    const who = (pid, verbForYou, verbForThem) =>
+                        pid === id ? `You ${verbForYou}` : `${gamePlayerName(uGame, pid)} ${verbForThem}`;
+
+                    const seasonEnd = (await getEloSeasonEnds(db, channel_id, session)).at(-1)?.endedAt;
+                    if (seasonEnd && uGame.acceptedAt < seasonEnd) {
+                        return refuse("Your last game belongs to a season that has ended, so it can't be undone.");
+                    }
+
+                    // Streaks sættes tilbage til hvad de var før kampen. Det holder kun
+                    // så længe kampen er den seneste for alle i den.
+                    const later = await games.findOne({
+                        _id: { $ne: uGame._id }, status: "ended", channelId: channel_id,
+                        acceptedAt: { $gt: uGame.acceptedAt }, ...involving(uIds)
+                    }, { session });
+                    if (later) return refuse(`${who(blocker(later), "have", "has")} finished another game since, so this one can no longer be undone.`);
+
+                    const busy = await games.findOne({
+                        status: { $in: ["pending", "started", "result"] }, channelId: channel_id, ...involving(uIds)
+                    }, { session });
+                    if (busy) return refuse(`${who(blocker(busy), "are", "is")} in another game right now. Finish or **/cancel** it before undoing.`);
+
+                    const claimed = await games.updateOne(
+                        { _id: uGame._id, status: "ended", acceptedAt: uGame.acceptedAt },
+                        {
+                            $set: { status: "started", team1Score: null, team2Score: null },
+                            $unset: { acceptedAt: "", settlement: "", betsSettled: "" }
+                        },
+                        { session }
+                    );
+                    if (claimed.modifiedCount === 0) return refuse("That game has just been undone by someone else.");
+
+                    const { field, players: settled, bets } = uGame.settlement;
+                    const before = new Map((await players
+                        .find({ channelId: channel_id, playerId: { $in: [...settled, ...bets].map(e => e.playerId) } }, { session })
+                        .toArray()).map(p => [p.playerId, p]));
+
+                    const ops = [
+                        ...settled.map(entry => ({ updateOne: {
+                            filter: { playerId: entry.playerId, channelId: channel_id },
+                            update: buildRatingUndo(field, entry)
+                        }})),
+                        ...bets.map(bet => ({ updateOne: {
+                            filter: { playerId: bet.playerId, channelId: channel_id },
+                            update: { $inc: { [field]: -bet.payout } }
+                        }}))
+                    ];
+                    if (ops.length > 0) await players.bulkWrite(ops, { session });
+                    return { game: uGame, before };
+                };
+
+                const session = client.startSession();
+                let outcome;
+                try {
+                    await session.withTransaction(async () => { outcome = await undo(session); });
+                } finally {
+                    await session.endSession();
+                }
+                if (outcome.refused) return respond(outcome.refused);
+
+                const { game: uGame, before: uBefore } = outcome;
+                const { field: uField, players: uPlayers, bets: uBets, isBlind: uBlind } = uGame.settlement;
+                const uLabel = uField === "singleRanking" ? "Elo" : "rating";
+                const uTeamNames = uGame.type === "single" ? null : await getGameTeamNames(db, channel_id, uGame);
+                const uMatch = uGame.type === "single"
+                    ? `${uGame.playerName1} vs ${uGame.playerName2}`
+                    : `${teamHeading(1, uTeamNames[1])} (${uGame.playerName1}, ${uGame.playerName2}) vs ` +
+                      `${teamHeading(2, uTeamNames[2])} (${uGame.playerName3}, ${uGame.playerName4})`;
+
+                // Blind afgøres af hvordan kampen blev afregnet, ikke af indstillingen
+                // nu: ellers ville en undo efter blind season afsløre de skjulte point.
+                let uMessage = `↩️ ${global_name} has *undone* the result of ${uMatch}.\n\n`;
+                if (uBlind) {
+                    uMessage += "🙈 The points went back in the shadows...\n";
+                } else {
+                    for (const entry of uPlayers) {
+                        const p = uBefore.get(entry.playerId);
+                        if (p) uMessage += `Reverted ${uLabel} for ${p.name}: ${p[uField]} -> ${p[uField] - entry.diff} (${-entry.diff})\n`;
+                    }
+                    if (uBets.length > 0) {
+                        uMessage += "\n**BETS**\n" + uBets.map(bet =>
+                            `${bet.playerName}'s bet on ${teamHeading(bet.team, uTeamNames?.[bet.team])} taken back: ` +
+                            `${bet.payout > 0 ? "-" : "+"}${Math.abs(bet.payout)} elo`).join('\n') + "\n";
+                    }
+                }
+                return respond(uMessage + "\nThe game is back on. Report the correct result with **/result**.");
+            }
 
             case "matches-overview":
                 const matches = await db.collection(GAMES_COLLECTION).find({
@@ -1238,7 +1367,7 @@ export function helpMessage(env) {
         `Start: **/play**. The game starts when 4 players join.\n` +
         `Don't like the teams? Type: **/reroll** (max ${MAX_REROLLS} times per game).\n\n` +
         "**GAMES**\n" +
-        `Report result: **/result**. Accept result: **/accept**.\n\n` +
+        `Report: **/result**. Accept: **/accept**. Wrong result accepted? **/undo-result**.\n\n` +
         "**BETTING**\n" +
         `Not playing? Bet on a team with **/bet**. You win or lose ${BET_SHARE * 100}% of what that team gets (at least ${BET_MINIMUM}).\n` +
         `Betting closes as soon as the result is reported.\n\n` +
@@ -1461,6 +1590,35 @@ export function buildRatingUpdate(ratingField, diff, score) {
     return update;
 }
 
+// Det modsatte af buildRatingUpdate, ud fra det /accept gemte på kampen.
+// Streaks kan ikke tælles tilbage (en sejr nulstiller nederlagsstimen), så de
+// sættes til hvad de var før kampen. Uafgjort rørte dem ikke.
+export function buildRatingUndo(ratingField, entry) {
+    const update = { $inc: { [ratingField]: -entry.diff } };
+    if (entry.score === 1) update.$inc.wins = -1;
+    else if (entry.score === 0) update.$inc.loses = -1;
+    if (entry.score !== 0.5) {
+        update.$set = { winningStreak: entry.winningStreak, losingStreak: entry.losingStreak };
+    }
+    return update;
+}
+
+const GAME_PLAYER_FIELDS = ["playerId1", "playerId2", "playerId3", "playerId4"];
+
+function gamePlayerIds(game) {
+    return GAME_PLAYER_FIELDS.map(f => game[f]).filter(Boolean);
+}
+
+function gamePlayerName(game, playerId) {
+    const i = GAME_PLAYER_FIELDS.findIndex(f => game[f] === playerId);
+    return i === -1 ? "Someone" : game[`playerName${i + 1}`];
+}
+
+// Mongo-filter på kampe hvor mindst én af spillerne er med.
+function involving(playerIds) {
+    return { $or: GAME_PLAYER_FIELDS.map(f => ({ [f]: { $in: playerIds } })) };
+}
+
 // /accept og /reject rammer forbi af to vidt forskellige grunde: enten venter
 // der intet resultat i kanalen, eller også er det en kamp man ikke selv er med
 // i. "Du skal være med i kampen" er direkte vildledende i det første tilfælde,
@@ -1615,8 +1773,9 @@ function calculateBetPayout(teamScore, teamEloDiff) {
 }
 
 async function settleBets(db, game, team1Diff, team2Diff, channelId, isBlind, teamNames) {
+    const none = { summary: "", payouts: [] };
     const bets = game.bets || [];
-    if (bets.length === 0) return "";
+    if (bets.length === 0) return none;
 
     // To spillere kan nå at skrive /accept samtidig. Den første der sætter
     // betsSettled vinder, så ingen får udbetalt to gange.
@@ -1624,13 +1783,13 @@ async function settleBets(db, game, team1Diff, team2Diff, channelId, isBlind, te
         { _id: game._id, betsSettled: { $ne: true } },
         { $set: { betsSettled: true } }
     );
-    if (claim.matchedCount === 0) return "";
+    if (claim.matchedCount === 0) return none;
 
     // Et væddemål flytter kun ratingen — ikke wins, loses eller streaks.
     const ratingField = game.type === "single" ? "singleRanking" : "doubleRanking";
 
     const lines = [];
-    let settled = 0;
+    const payouts = [];
 
     for (const bet of bets) {
         const teamScore = bet.team === 1 ? game.team1Score : game.team2Score;
@@ -1651,13 +1810,13 @@ async function settleBets(db, game, team1Diff, team2Diff, channelId, isBlind, te
         );
         if (!updated) continue; // spilleren er væk, fx efter /reset-season
 
-        settled++;
+        payouts.push({ playerId: bet.playerId, playerName: bet.playerName, team: bet.team, payout });
         lines.push(`${bet.playerName} bet on ${teamHeading(bet.team, teamNames?.[bet.team])}: ${payout > 0 ? "+" : ""}${payout} elo -> ${updated[ratingField]}`);
     }
 
-    if (lines.length === 0) return "";
-    if (isBlind) return `**BETS**\n🙈 ${settled} bet(s) were settled in the shadows.`;
-    return `**BETS**\n${lines.join('\n')}`;
+    if (lines.length === 0) return { summary: "", payouts };
+    if (isBlind) return { summary: `**BETS**\n🙈 ${payouts.length} bet(s) were settled in the shadows.`, payouts };
+    return { summary: `**BETS**\n${lines.join('\n')}`, payouts };
 }
 
 // --- RNGdle ---
@@ -2612,13 +2771,13 @@ export async function runMonthlyReset(client, db, env, channelId, now) {
 
 // Hvornår hver Elo-sæson sluttede. Kampene har intet sæsonnummer, så det er
 // arkiveringen i /reset-season der trækker grænsen. Sorteret efter seasonId.
-async function getEloSeasonEnds(db, channelId) {
+async function getEloSeasonEnds(db, channelId, session) {
     return db.collection(PLAYERS_HISTORY_COLLECTION).aggregate([
         { $match: { channelId } },
         { $group: { _id: "$seasonId", endedAt: { $min: "$archivedAt" } } },
         { $sort: { _id: 1 } },
         { $project: { _id: 0, seasonId: "$_id", endedAt: 1 } }
-    ]).toArray();
+    ], { session }).toArray();
 }
 
 // Sæsonen der var i gang på tidspunktet: den første der sluttede bagefter, og
