@@ -11,7 +11,7 @@
 //   node test/reply.mjs
 
 import {
-    sendReply, buildRatingUpdate, EPHEMERAL_COMMANDS,
+    sendReply, buildRatingUpdate, buildRatingUndo, EPHEMERAL_COMMANDS,
     teamPairKey, normalizeTeamName, teamHeading,
     makePercentileLookup, formatPercentileShort, formatRngdleHistory, rngdleHistoryPage,
     recordsForDay, formatRngdleDayResult, fitRngdleAnnouncement,
@@ -109,6 +109,33 @@ check('nederlag: point ned, nederlagsstime op, sejrsstime nulstilles',
 check('uafgjort rykker kun pointene',
     buildRatingUpdate('doubleRanking', 3, 0.5),
     { $inc: { doubleRanking: 3 } });
+
+// --- /undo-result ---
+
+// Kører en Mongo-opdatering med $inc og $set på et almindeligt objekt.
+function applyUpdate(doc, update) {
+    const out = { ...doc };
+    for (const [k, v] of Object.entries(update.$inc ?? {})) out[k] = (out[k] ?? 0) + v;
+    return Object.assign(out, update.$set ?? {});
+}
+
+// /undo-result skal efterlade spilleren præcis som før kampen, uanset resultatet og
+// uanset hvilken stime spilleren stod i.
+{
+    const before = { doubleRanking: 1000, wins: 4, loses: 3, winningStreak: 0, losingStreak: 2 };
+    for (const [label, diff, score] of [['sejr', 16, 1], ['nederlag', -16, 0], ['uafgjort', 3, 0.5]]) {
+        const accepted = applyUpdate(before, buildRatingUpdate('doubleRanking', diff, score));
+        const entry = { playerId: 'p', diff, score, winningStreak: before.winningStreak, losingStreak: before.losingStreak };
+        check(`/undo-result af ${label} giver spilleren tilbage som før kampen`,
+            applyUpdate(accepted, buildRatingUndo('doubleRanking', entry)), before);
+    }
+}
+
+check('/undo-result af uafgjort rører ikke streaks',
+    buildRatingUndo('singleRanking', { diff: 3, score: 0.5, winningStreak: 5, losingStreak: 0 }),
+    { $inc: { singleRanking: -3 } });
+
+check('/help nævner /undo-result', helpMessage({}).includes('/undo-result'), true);
 
 // --- Holdnavne ---
 

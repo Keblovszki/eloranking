@@ -8,7 +8,7 @@ En Discord-bot der holder styr på Elo-ranking for single- og double-kampe. Bygg
 
 - Elo-ranking for både single- og double-kampe
 - Sæsoner med historik og statistik
-- Udfordringer, resultatrapportering og accept/afvis-flow
+- Udfordringer, resultatrapportering og accept/afvis-flow, og `/undo-result` af et resultat der blev accepteret forkert
 - Væddemål (`/bet`): tilskuere kan satse på et hold i en igangværende kamp og vinde eller tabe
   20 % af holdets Elo-ændring (mindst 1 point)
 - Holdnavne, som et makkerpar selv sætter pr. kanal
@@ -132,6 +132,34 @@ betyder bare "intet navn", så der er ikke noget at migrere.
 
 De tre kommandoer skal registreres i Discord med `command-setup.js` — se
 afsnittet ovenfor.
+
+## Fortryd et resultat
+
+Et forkert resultat der endnu ikke er accepteret, afvises med `/reject`. Er det
+først accepteret, kan enhver af kampens spillere skrive `/undo-result`. Så rulles
+spillerens senest accepterede kamp tilbage:
+
+- Elo, sejre og nederlag trækkes fra igen, og streaks sættes tilbage til hvad de
+  var før kampen.
+- Væddemålene på kampen trækkes tilbage, og de afregnes igen, når kampen bliver
+  accepteret på ny.
+- Kampen står igen som startet, så det rigtige resultat kan indberettes med
+  `/result`. Der kan stadig ikke væddes på den, og holdene kan ikke blandes om
+  med `/reroll`.
+
+`/accept` gemmer på kampen præcis hvad den flyttede, og `/undo-result` trækker netop det
+fra. En kamp hvis afregning ikke står på kampen, kan derfor ikke fortrydes.
+Der er ingen tidsgrænse, men `/undo-result` afvises når:
+
+- en af spillerne har spillet en anden kamp færdig siden. Stimerne ville ellers
+  blive sat tilbage hen over den nyere kamp.
+- en af spillerne er i gang med en anden kamp, for kampen bliver aktiv igen.
+- kampen hører til en sæson der er afsluttet.
+
+Tilbageføringen og opdateringen af kampen sker i én transaktion, så kampen først
+kan accepteres igen, når pointene er trukket tilbage, og et sæsonskifte midt i
+en `/undo-result` ikke kan efterlade forkerte point. Om kampen blev afregnet i
+blind season, gemmes på kampen, så en `/undo-result` aldrig afslører skjulte point.
 
 ## Tilfældige hold
 

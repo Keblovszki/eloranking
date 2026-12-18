@@ -20,6 +20,7 @@ const ALL_COMMANDS = [
     { name: "cancel", description: "Cancel your current game", type: 1 },
     { name: "accept", description: "Accept the reported result", type: 1 },
     { name: "reject", description: "Reject the reported result", type: 1 },
+    { name: "undo-result", description: "Undo the result of your last accepted game", type: 1 },
     { name: "help", description: "Learn how the bot works", type: 1 },
     { name: "roll", description: "RNGdle: roll your number of the day", type: 1 },
     {
